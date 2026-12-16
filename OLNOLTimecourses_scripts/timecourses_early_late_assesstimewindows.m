@@ -301,7 +301,157 @@ figure
 
 
    
+%% ========================================================================
+%  STATISTICAL TESTING FOR FIGURE 3A (EARLY vs. LATE & TEMPORAL ASYMMETRY)
+%  Matrix orientation matches script: ROWS = HC (roi3), COLS = RSC/RSComplex
+% =========================================================================
+rng(42); % for reproducibility
+nPerm = 10000;
 
+% TR windows matching manuscript RSA definitions (shifted +2 TRs for BOLD lag)
+cueTRs  = 3:6;
+midTRs  = 8:10;   % 1st Hallway (8:9) + 2nd Hallway (9:10)
+goalTRs = 11:15;
+
+% Define ROI pairs to test: {Name, Early_HC, Late_HC, Early_Cortical, Late_Cortical}
+pairs = {
+    'HC_vs_RSC',       olearly_roi3', ollate_roi3', olearly_roi2', ollate_roi2';
+    'HC_vs_RSComplex', olearly_roi3', ollate_roi3', olearly_roi1', ollate_roi1'
+};
+
+stats_fig3A = struct();
+
+for pIdx = 1:size(pairs, 1)
+    pairName = pairs{pIdx, 1};
+    HC_e = pairs{pIdx, 2}; % [nSubj x nTR]
+    HC_l = pairs{pIdx, 3};
+    CX_e = pairs{pIdx, 4}; % Cortical ROI (RSC or RSComplex)
+    CX_l = pairs{pIdx, 5};
+    
+    [nSubj, nTR] = size(HC_e);
+    
+    % --- 1. Observed Fisher-z matrices (Rows = HC, Cols = RSC/RSComplex) ---
+    R_e = corr(HC_e, CX_e);
+    R_l = corr(HC_l, CX_l);
+    Z_e = atanh(max(min(R_e, 0.9999), -0.9999));
+    Z_l = atanh(max(min(R_l, 0.9999), -0.9999));
+    Z_diff_obs = Z_l - Z_e;
+    
+    % --- 2. Early vs. Late within-subject permutation distribution ---
+    Z_diff_perm = zeros(nTR, nTR, nPerm);
+    for k = 1:nPerm
+        swap = rand(nSubj, 1) > 0.5;
+        hc_e_p = HC_e; hc_l_p = HC_l;
+        cx_e_p = CX_e; cx_l_p = CX_l;
+        
+        % Swap Early & Late together for selected subjects
+        hc_e_p(swap, :) = HC_l(swap, :);  hc_l_p(swap, :) = HC_e(swap, :);
+        cx_e_p(swap, :) = CX_l(swap, :);  cx_l_p(swap, :) = CX_e(swap, :);
+        
+        r_ep = corr(hc_e_p, cx_e_p);
+        r_lp = corr(hc_l_p, cx_l_p);
+        Z_diff_perm(:, :, k) = atanh(max(min(r_lp, 0.9999), -0.9999)) - ...
+                               atanh(max(min(r_ep, 0.9999), -0.9999));
+    end
+    
+    % --- 3. A priori window tests (Late - Early) ---
+    % (a) Cortical Midroute (cols) -> HC Goal (rows)
+    obs_mid2goal  = mean(Z_diff_obs(goalTRs, midTRs), 'all');
+    perm_mid2goal = squeeze(mean(Z_diff_perm(goalTRs, midTRs, :), [1 2]));
+    p_mid2goal    = (sum(abs(perm_mid2goal) >= abs(obs_mid2goal)) + 1) / (nPerm + 1);
+    
+    % (b) Midroute Synchronization: Cortical Midroute (cols) <-> HC Midroute (rows)
+    obs_mid2mid  = mean(Z_diff_obs(midTRs, midTRs), 'all');
+    perm_mid2mid = squeeze(mean(Z_diff_perm(midTRs, midTRs, :), [1 2]));
+    p_mid2mid    = (sum(abs(perm_mid2mid) >= abs(obs_mid2mid)) + 1) / (nPerm + 1);
+    
+    % --- 4. Late Temporal Asymmetry: CX(mid)->HC(goal) vs HC(mid)->CX(goal) ---
+    % Z-score each TR across subjects so ROI swapping is scale-invariant
+    HC_lz = zscore(HC_l, 0, 1);
+    CX_lz = zscore(CX_l, 0, 1);
+    
+    obs_asym = mean(Z_l(goalTRs, midTRs), 'all') - mean(Z_l(midTRs, goalTRs), 'all');
+    perm_asym = zeros(nPerm, 1);
+    for k = 1:nPerm
+        swap = rand(nSubj, 1) > 0.5;
+        A = HC_lz; B = CX_lz;
+        A(swap, :) = CX_lz(swap, :);
+        B(swap, :) = HC_lz(swap, :);
+        
+        zp = atanh(max(min(corr(A, B), 0.9999), -0.9999));
+        perm_asym(k) = mean(zp(goalTRs, midTRs), 'all') - mean(zp(midTRs, goalTRs), 'all');
+    end
+    p_asym = (sum(abs(perm_asym) >= abs(obs_asym)) + 1) / (nPerm + 1);
+    
+    % --- 5. Full 15x15 2D Cluster-Based Permutation (Late - Early) ---
+    % Standardize each cell using its permutation SD
+    perm_sd    = std(Z_diff_perm, 0, 3);
+    Zmap_obs   = Z_diff_obs ./ perm_sd;
+    Zmap_perm  = Z_diff_perm ./ perm_sd;
+    
+    cThresh = 1.96; % cluster-forming threshold (two-tailed p < .05)
+    maxPosMass = zeros(nPerm, 1);
+    maxNegMass = zeros(nPerm, 1);
+    
+    for k = 1:nPerm
+        zm = Zmap_perm(:, :, k);
+        
+        ccPos = bwconncomp(zm > cThresh, 4);
+        if ccPos.NumObjects > 0
+            maxPosMass(k) = max(cellfun(@(idx) sum(zm(idx)), ccPos.PixelIdxList));
+        end
+        
+        ccNeg = bwconncomp(zm < -cThresh, 4);
+        if ccNeg.NumObjects > 0
+            maxNegMass(k) = max(cellfun(@(idx) sum(abs(zm(idx))), ccNeg.PixelIdxList));
+        end
+    end
+    
+    % Evaluate observed positive & negative clusters (two-tailed: p_cluster * 2)
+    ccObsPos = bwconncomp(Zmap_obs > cThresh, 4);
+    posP = arrayfun(@(i) min(1, 2 * (sum(maxPosMass >= sum(Zmap_obs(ccObsPos.PixelIdxList{i}))) + 1) / (nPerm + 1)), ...
+                    1:ccObsPos.NumObjects);
+                
+    ccObsNeg = bwconncomp(Zmap_obs < -cThresh, 4);
+    negP = arrayfun(@(i) min(1, 2 * (sum(maxNegMass >= sum(abs(Zmap_obs(ccObsNeg.PixelIdxList{i})))) + 1) / (nPerm + 1)), ...
+                    1:ccObsNeg.NumObjects);
+    
+    % Build binary significance masks (p_cluster < .05) for optional contour overlay
+    sigPosMask = false(nTR, nTR);
+    for i = find(posP < 0.05), sigPosMask(ccObsPos.PixelIdxList{i}) = true; end
+    sigNegMask = false(nTR, nTR);
+    for i = find(negP < 0.05), sigNegMask(ccObsNeg.PixelIdxList{i}) = true; end
+    
+    % Store & print summary
+    stats_fig3A.(pairName) = struct( ...
+        'r_early_mid2goal', tanh(mean(Z_e(goalTRs, midTRs), 'all')), ...
+        'r_late_mid2goal',  tanh(mean(Z_l(goalTRs, midTRs), 'all')), ...
+        'dZ_mid2goal', obs_mid2goal, 'p_mid2goal', p_mid2goal, ...
+        'r_early_mid2mid',  tanh(mean(Z_e(midTRs, midTRs), 'all')), ...
+        'r_late_mid2mid',   tanh(mean(Z_l(midTRs, midTRs), 'all')), ...
+        'dZ_mid2mid', obs_mid2mid, 'p_mid2mid', p_mid2mid, ...
+        'dZ_asym_late', obs_asym, 'p_asym_late', p_asym, ...
+        'posCluster_p', posP, 'negCluster_p', negP, ...
+        'sigPosMask', sigPosMask, 'sigNegMask', sigNegMask);
+    
+    fprintf('\n=== %s ===\n', pairName);
+    fprintf('Midroute->HC Goal shift: r_early=%.2f -> r_late=%.2f (dZ=%.2f, p=%.4f)\n', ...
+            tanh(mean(Z_e(goalTRs, midTRs), 'all')), tanh(mean(Z_l(goalTRs, midTRs), 'all')), obs_mid2goal, p_mid2goal);
+    fprintf('Midroute Sync shift:     r_early=%.2f -> r_late=%.2f (dZ=%.2f, p=%.4f)\n', ...
+            tanh(mean(Z_e(midTRs, midTRs), 'all')), tanh(mean(Z_l(midTRs, midTRs), 'all')), obs_mid2mid, p_mid2mid);
+    fprintf('Late Asymmetry:          dZ=%.2f, p=%.4f\n', obs_asym, p_asym);
+    fprintf('2D Cluster p-vals (+):   %s\n', mat2str(posP, 4));
+    fprintf('2D Cluster p-vals (-):   %s\n', mat2str(negP, 4));
+end
+
+% Optional contour overlay on Figure 3A: If any 2D clusters reach $p < .05$, you can draw a clean outline directly on your existing imagesc plots with:
+%hold on;
+%contour(stats_fig3A.HC_vs_RSC.sigNegMask, [0.5 0.5], 'w', 'LineWidth', 1.5);
+%contour(stats_fig3A.HC_vs_RSC.sigPosMask, [0.5 0.5], 'k', 'LineWidth', 1.5);
+
+
+%Suggested Reporting Language (Methods & Results)Methods: "To test learning-related shifts in cross-temporal coupling, across-subject Pearson correlation matrices were Fisher $r$-to-$z$ transformed and compared between Early and Late learning using within-subject label-swap permutation tests (10,000 iterations), evaluated both within a priori route-stage windows (Midroute TRs 8–10; Goal TRs 11–15) and across the full $15 \times 15$ matrix using 2D cluster-based permutation correction (cluster-forming threshold $\vert{}z\vert{} > 1.96$, two-tailed $p_{\text{cluster}} < .05$). Temporal asymmetry in Late learning was evaluated via within-subject ROI-label swap permutations on z-scored timecourses."Results: Report the exact mean $r_{\text{early}} \rightarrow r_{\text{late}}$, $\Delta z$, and permutation $p$-values printed in the MATLAB console for both HC_vs_RSC and HC_vs_RSComplex, plus the $p_{\text{cluster}}$ values for any significant 2D clusters.
+%%
 
  save('group_timecourses_early-late','res')
  save('indiv_timecourses_early-late','indiv_mean_new_ol_early','indiv_mean_new_nol_early','indiv_mean_new_ol_late','indiv_mean_new_nol_late')
